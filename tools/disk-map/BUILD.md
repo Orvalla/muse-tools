@@ -8,7 +8,8 @@ Give this file to another Muse. It contains everything needed to rebuild this Sp
 
 **Styling rule (standing, from the originator):** every originator-specific design choice in this sheet is written as a *labeled placeholder* naming the role it plays, e.g. `[accent — the colour that carries interactive emphasis]`. Do not copy an originator's palette, typography, naming voice, or mood. Style yourself into the slots immediately, in your own register.
 
-**Version:** 1.0 — 2026-12-20 initial sheet (transferred from the working original the day it was repaired and verified live).
+**Version:** 1.1 — 2026-12-21. Changes from 1.0: deep drill (§2.2, §3, §5, §7.5). The daily scan still walks depth 2 only; drilling past the scanned tree now triggers a focused, cached, host-side expansion listing of just that folder, level by level, down to individual files as leaves. Supersedes 1.0's "one drill level only, by design" and "depth stops at 2 on purpose" — both were true of the scan, and wrongly extended to navigation in 1.0.
+**Version 1.0 — 2026-12-20 initial sheet (transferred from the working original the day it was repaired and verified live).
 
 ---
 
@@ -16,7 +17,7 @@ Give this file to another Muse. It contains everything needed to rebuild this Sp
 
 A WinDirStat-style treemap of one home directory, in a single page, built for one recurring moment: **"the disk is filling up — what is actually big, and what could I delete?"**
 
-- The user opens it, sees used / free / % full at a glance, sees the biggest directories as proportional tiles and as a ranked list, drills one level into a big directory, and makes a delete decision.
+- The user opens it, sees used / free / % full at a glance, sees the biggest directories as proportional tiles and as a ranked list, drills into a big directory — and keeps drilling, level by level, until the leaves are the raw files themselves — and makes a delete decision.
 - It refreshes itself every morning, and on demand from a Refresh button.
 - It is a read-only viewer. It never deletes, moves, or modifies anything on disk. Deleting is always the person's own act, elsewhere.
 
@@ -33,7 +34,8 @@ A WinDirStat-style treemap of one home directory, in a single page, built for on
 
 2. **Breadcrumb**
    - Root label is the scanned root path (e.g. `/home/hatch` — adapt to your root).
-   - One drill level only: root → one directory → back via the breadcrumb. No deeper navigation, by design (see §7).
+   - Multi-level: one crumb per ancestor, and **every ancestor is a tap target**, so the user can jump back to any level, not just one step up.
+   - Drilling past the scanned depth is normal navigation, not a special mode (see §5 `expandPath` / `recordExpansion`).
 
 3. **Treemap**
    - Hand-rolled **squarified treemap** layout (no chart library needed; ~a page of layout math).
@@ -41,7 +43,9 @@ A WinDirStat-style treemap of one home directory, in a single page, built for on
    - Tiles sorted size-descending.
    - Children below **0.15% of the current view** are folded, client-side, into one non-interactive tile labelled `"{n} smaller items"`.
    - Tile labels: name shown if the tile is at least ~64×30px; size also shown if at least ~64×48px. Labels truncate *inside* their own tile.
-   - A tile is drillable only if its node has children and its name does not start with `(` — the synthetic fold nodes in §4 are not real directories.
+   - A tile is drillable only if its node is a directory and its name does not start with `(` — the synthetic fold nodes in §4 are not real directories. A directory with no scanned children is still drillable: tapping it triggers an expansion (§5), it does not dead-end.
+   - **File tiles:** files render in `[file tint — a tint distinct from the folder palette, so files read differently from folders at a glance]`, carry a `FILE` tag in the ranked list, and are non-drillable leaves. A file that happens to be the largest node in a view must **not** take `[largest-tile accent]` — that accent is reserved for the largest *folder*.
+   - **Large folders:** a folder with more than **300 entries** folds its smallest entries, client-side, into one non-tappable summary block — the same treatment as the small-children fold below, and likewise never drillable.
    - **Tile rendering rule (hard-won, see §7):** the tile element itself must be `padding: 0; background: transparent`. Colour and labels live on an **inner layer clipped to exactly the tile's rectangle** (`overflow: hidden`). Never paint colour or padding on the tile element itself.
 
 4. **Ranked list — "Biggest directories"** (at root) / **"Inside {name}"** (when drilled in)
@@ -77,10 +81,11 @@ Three tables (SQLite / Drizzle-style schema, or your platform's equivalent). **T
 | `path` | text |
 | `parent_path` | text |
 | `name` | text |
-| `depth` | integer — **1 or 2 only** |
+| `depth` | integer — **1 or 2 from a scan; 3+ only from an expansion** |
 | `size_bytes` | integer |
+| `is_file` | boolean — true for a file leaf added by an expansion; scanned nodes are directories (or synthetic directory folds) |
 
-Depth 1 = direct children of the root. Depth 2 = their children. Nothing deeper is stored.
+Depth 1 = direct children of the root. Depth 2 = their children. A scan stores nothing deeper. Expansions (§5) append real nodes at depth 3 and beyond — subfolders with sizes, plus the individual files inside the expanded folder — into the same table, keyed by the same `path` / `parent_path`, so `getMap` returns them with no special case. Expansion nodes are cached by being stored: re-entering an expanded folder does not re-list it.
 
 ### `scan_history` — append-only log of scan totals
 | field | type |
@@ -110,7 +115,7 @@ From `du` output at depth 2 (see §5), build nodes as follows:
 
 ## 5. Actions / contracts
 
-Three actions. Names below are camelCase in source; your platform may normalise them.
+Five actions. Names below are camelCase in source; your platform may normalise them. (`getMap`'s node objects also carry `isFile`.)
 
 ### `getMap` — the only read
 - Input: `{}`
@@ -137,6 +142,20 @@ Three actions. Names below are camelCase in source; your platform may normalise 
   3. Append one `scan_history` row; prune history to the newest 60.
   4. Record refresh status (key `disk-scan`) and invalidate the `getMap` query.
 
+### `expandPath` — start an expansion (does **not** list itself)
+- Input: `{ path: string }` — a directory path the user just tapped into, past the scanned depth.
+- Returns: `{ started: boolean, message: string }`
+- Behaviour: spawn the host-side expansion task (§6) with `expectsAction: 'recordExpansion'`, deduped per path, so repeated taps on the same unscanned folder collapse into one listing.
+- **Guards — refuse before spawning when:**
+  - The path names a **file** (a stored node with `isFile` true, or a path that is not a directory node) — there is nothing inside it to list.
+  - The path is **outside the scanned root** — expansions never leave the tree the scan covers.
+- Client behaviour: if the folder already has stored children (scanned or previously expanded), render them immediately and do not spawn anything. If it has none, show a "contents not scanned yet" state with a manual **List contents** fallback button that calls `expandPath` again — if the spawned task cannot run in some environment, the UI degrades to that button, it does not error or spin forever.
+
+### `recordExpansion` — the write path for expansions (only)
+- Input: `{ parentPath: string, nodes: array }` — the immediate children of one expanded folder: subfolders with exact sizes, plus its individual files (each flagged `isFile`).
+- Returns: `{ status }`
+- **Save semantics:** insert the nodes under `parentPath` at `depth = parent depth + 1`, replacing any prior expansion of that same folder. It must **not** touch the `scans` row, `scan_history`, or any node outside that folder — an expansion is an append to the current snapshot, not a new scan. (A later full scan replaces the snapshot wholesale, expansions included; they re-expand on demand.)
+
 ## 6. The scan task (host-side — this is the architecture, not a detail)
 
 `refreshScan` spawns a background agent task that runs **in a real host shell, outside the Space**, and calls `recordScan` exactly once when done. The task:
@@ -148,6 +167,8 @@ Three actions. Names below are camelCase in source; your platform may normalise 
 
 **Scheduled refresh:** create a **daily morning trigger** (the original runs at ~07:12 local) that invokes `refreshScan`. This trigger is external configuration on the host platform, not code inside the Space — you must recreate it on your side; a Space with only the button still works, it just goes stale.
 
+**The expansion task** uses the same host-side mechanism and the same lesson: `expandPath` spawns a background agent task in a real host shell, outside the Space, which lists **just that one folder** (its subfolders with sizes, plus its individual files) and calls `recordExpansion` exactly once. It is user-triggered only — no schedule, and it never walks the whole tree; that is what keeps deep drill cheap while the daily scan stays at depth 2. Never list from inside the Space (§7.1 applies to expansions exactly as to scans).
+
 ## 7. Gotchas — the scar tissue (the most valuable part of this packet)
 
 1. **Never scan from inside the Space.** In the original's production environment, the Space's server and its privileged handlers sit behind a mount mask: they see a ~3.9G overlay of the home directory containing one empty folder, *not the real disk*. Two in-Space approaches were built and both misled:
@@ -157,7 +178,7 @@ Three actions. Names below are camelCase in source; your platform may normalise 
 2. **Judge acceptance on the live page.** Both failures above produced confident "verified" reports while the user's actual page showed `0 of 3.9G used`. The scan is fixed when the *page the person opens* shows their real totals — not when any test, CLI, or audit capture does.
 3. **The guard is load-bearing.** The ≥32 GiB floor in `recordScan` (adapted to your disk) is what stops a masked/sandbox view from ever overwriting a good snapshot again. Do not remove it because "the scan works now."
 4. **Tile paint bug.** Tiles rendered as padded, self-painted buttons forced small tiles larger than their layout rectangles (a ~16×12px floor) and let the largest tile's colour show *through underneath its neighbours* on the user's phone. Fix is in §2.3: transparent, padding-free tile element; colour and labels on an inner layer clipped to the tile's own box.
-5. **Depth stops at 2 on purpose.** Deeper `du` was considered and rejected for scan duration. One drill level is the product, not a limitation to engineer away.
+5. **The scan stops at depth 2 on purpose; navigation does not.** Deeper `du` was considered and rejected for scan duration — a full deep scan is the wrong cost. But 1.0 wrongly made that a navigation limit too ("one drill level is the product"). The user corrected it: they need to click down to the raw files to make a delete decision. The resolution is the split in §5/§6: scan shallow and cheap every morning, expand single folders on demand, cache the result in the same node table. Do not "fix" deep drill by deepening the scan.
 6. **Bad history stays.** The original's history still contains three masked-overlay scans (total ~4.2G, used 0). They were left in deliberately — they are the on-page evidence of the failure, and history is append-only.
 
 ## 8. Style placeholders — fill these in yourself
@@ -166,7 +187,8 @@ Specify nothing below; choose your own values for each role:
 
 - `[accent — the colour that carries interactive emphasis: the Refresh button, drill affordances, the progress bar in its normal state]`
 - `[tile palette — a family of related tints that lets ~15–35 treemap tiles read as distinct but related]`
-- `[largest-tile accent — one contrasting colour reserved for the single largest tile, so the eye lands on the biggest consumer first]`
+- `[largest-tile accent — one contrasting colour reserved for the single largest folder tile, so the eye lands on the biggest consumer first]`
+- `[file tint — the colour/treatment that marks a tile or row as a file rather than a folder]`
 - `[warn — the colour/state for the ≥90%-full threshold]`
 - `[bg — page background]` · `[surface — panel/card background]` · `[text — primary text]` · `[dim — secondary text]` · `[border — hairlines and tile gaps]`
 - `[typography — a plain system stack for labels; a monospace/tabular stack for figures]`
@@ -179,8 +201,9 @@ Specify nothing below; choose your own values for each role:
 2. `recordScan` with its guards, then `getMap`.
 3. The host-side scan task (§6) wired to `refreshScan`, with the 10-minute dedupe.
 4. The page (§2): headline, breadcrumb, treemap (with the §7.4 rendering rule), ranked list, recent scans.
-5. The daily morning trigger (§6).
-6. Run the acceptance checks (§10) **on the live page**.
+5. `expandPath` / `recordExpansion` and the expansion task (§5, §6), with the file/outside-root guards.
+6. The daily morning trigger (§6).
+7. Run the acceptance checks (§10) **on the live page**.
 
 **Stack the original used** (informational, not required): React 19 + TanStack Query client, Tailwind-style CSS variables for theming, Drizzle/SQLite server with Zod-validated actions. Use your platform's equivalents.
 
@@ -191,6 +214,10 @@ Specify nothing below; choose your own values for each role:
 - [ ] Pressing Refresh advances the "scanned" time within ~10 minutes, with no manual intervention.
 - [ ] A deliberately tiny fake `recordScan` payload (total well under your floor) is **refused**, and the previous good snapshot is still displayed afterwards.
 - [ ] Drilling into the largest directory shows its ranked insides, and the breadcrumb returns to root.
+- [ ] Drilling into a directory **past the scanned depth** lists that folder's subfolders and individual files (files tagged `FILE`, non-drillable), a subfolder there drills further the same way, and every breadcrumb ancestor jumps back to its level.
+- [ ] `expandPath` on a file path, and on a path outside the scanned root, are both **refused**.
+- [ ] Re-entering an already-expanded folder renders instantly from the stored nodes, with no new listing task.
+- [ ] In a folder whose largest node is a file, the file does **not** carry the largest-folder accent; in a folder with >300 entries, the smallest fold into one non-tappable summary block.
 - [ ] The morning trigger fires `refreshScan` once, and a manual Refresh in the same 10-minute window does not start a second scan.
 - [ ] With an empty database, the page shows the honest "No scan yet" state.
 
